@@ -38,11 +38,31 @@ const candidatePaths = () => {
     );
   }
 
+  if (process.platform === "linux") {
+    candidates.push(
+      "/usr/bin/google-chrome",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/opt/google/chrome/chrome",
+    );
+  }
+
   return candidates.filter(Boolean);
 };
 
 async function launchChromium(options = {}) {
-  const launchOptions = { headless: true, ...options };
+  const defaultLinuxArgs =
+    process.platform === "linux"
+      ? ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+      : [];
+  const mergedArgs = Array.from(
+    new Set([...defaultLinuxArgs, ...(Array.isArray(options.args) ? options.args : [])]),
+  );
+  const launchOptions = {
+    headless: true,
+    ...options,
+    ...(mergedArgs.length ? { args: mergedArgs } : {}),
+  };
 
   for (const executablePath of candidatePaths()) {
     if (!fs.existsSync(executablePath)) continue;
@@ -70,7 +90,9 @@ async function launchChromium(options = {}) {
           channel: "chrome",
         });
       } catch (chromeError) {
-        throw chromeError;
+        throw new Error(
+          `Chromium launch failed (${message}); chrome fallback failed (${chromeError?.message || chromeError})`,
+        );
       }
     }
     throw error;
