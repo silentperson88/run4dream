@@ -1,6 +1,7 @@
 const { pool } = require("../config/db");
 const { toNullableNumber, syncSerialSequence } = require("./common");
 const { normalizeSymbolForMatch, normalizeNameForMatch, TRAILING_SYMBOL_SUFFIX_PATTERN } = require("../utils/stockSymbolMatch");
+const { classifyScrip } = require("../utils/scripClassifier");
 
 const normalizeRawStock = (row = {}) => ({
   ...row,
@@ -76,7 +77,7 @@ const create = async (data = {}, db = pool) => {
   const symbol = String(data.symbol ?? "").trim();
   const name = String(data.name ?? "").trim();
   const exchSeg = String(data.exchange ?? data.exch_seg ?? "").trim().toUpperCase();
-  const instrumentType = String(data.instrumenttype ?? "EQ").trim().toUpperCase() || "EQ";
+  const instrumentType = String(data.instrumenttype ?? "").trim().toUpperCase();
   const lotsize = Number(data.lotsize ?? data.lot ?? 1);
   const tickSize = toNullableNumber(data.tick_size ?? data.tickSize);
 
@@ -84,12 +85,23 @@ const create = async (data = {}, db = pool) => {
     throw new Error("symbol, name and exchange are required");
   }
 
+  const classified = classifyScrip({
+    token,
+    symbol,
+    name,
+    exchSeg,
+    instrumentType,
+  });
+
   const params = [
     token,
     symbol,
     name,
     exchSeg,
     instrumentType,
+    classified.assetClass,
+    classified.series,
+    classified.isTradableCandidate,
     Number.isFinite(lotsize) ? lotsize : 1,
     tickSize,
     String(data.status ?? (token ? "pending" : "missing_token")).trim() || (token ? "pending" : "missing_token"),
@@ -101,18 +113,22 @@ const create = async (data = {}, db = pool) => {
     const { rows } = await db.query(
       `
         INSERT INTO rawstocks (
-          token, symbol, name, exch_seg, instrumenttype, lotsize, tick_size, status, security_code
+          token, symbol, name, exch_seg, instrumenttype, asset_class, series,
+          is_tradable_candidate, lotsize, tick_size, status, security_code
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-        ON CONFLICT (token) DO UPDATE SET
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (exch_seg, token) WHERE token IS NOT NULL DO UPDATE SET
           symbol = EXCLUDED.symbol,
           name = EXCLUDED.name,
-          exch_seg = EXCLUDED.exch_seg,
           instrumenttype = EXCLUDED.instrumenttype,
+          asset_class = EXCLUDED.asset_class,
+          series = EXCLUDED.series,
+          is_tradable_candidate = EXCLUDED.is_tradable_candidate,
           lotsize = EXCLUDED.lotsize,
           tick_size = EXCLUDED.tick_size,
           security_code = EXCLUDED.security_code,
-          status = EXCLUDED.status
+          status = EXCLUDED.status,
+          last_synced_at = NOW()
         RETURNING *
       `,
       params,

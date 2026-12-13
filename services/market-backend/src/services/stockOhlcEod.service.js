@@ -1,6 +1,6 @@
 const eodRepo = require("../repositories/eod.repository");
 const { SmartApiPriceService } = require("./smartapi.service");
-const { toSmartApiDate, normalizeEodDate } = require("../utils/Mthods.utils");
+const { toSmartApiDate, normalizeEodDate, toIstDateKey } = require("../utils/Mthods.utils");
 const { computeDerivedMetricsForCandles } = require("./eodDerivedMetrics.service");
 const activeStockService = require("./activestock.service");
 const stockMasterService = require("./stockMaster.service");
@@ -14,16 +14,11 @@ async function createOhlcEod(payload) {
 }
 
 async function createEodForAllStocks(eodData = []) {
-  if (!eodData.length) return;
+  if (!eodData.length) return { insertedCount: 0, writeErrors: 0 };
 
-  let inserted = 0;
-  for (const doc of eodData) {
-    await eodRepo.upsertDailyCandle(doc);
-    inserted += 1;
-  }
-
+  const res = await eodRepo.upsertDailyCandlesBulk(eodData);
   return {
-    insertedCount: inserted,
+    insertedCount: Number(res?.insertedCount || eodData.length),
     writeErrors: 0,
   };
 }
@@ -429,11 +424,11 @@ async function fetchEodByMasterIdRangePreview({
 }
 
 function toIsoDateOnly(date) {
-  const parsed = new Date(date);
-  if (Number.isNaN(parsed.getTime())) {
+  const iso = toIstDateKey(date);
+  if (!iso) {
     throw new RangeError(`Invalid date value for toIsoDateOnly: ${date}`);
   }
-  return parsed.toISOString().slice(0, 10);
+  return iso;
 }
 
 function addDays(date, days) {
@@ -443,15 +438,17 @@ function addDays(date, days) {
 }
 
 function buildFiveYearDateRanges(fromDate, toDate) {
+  const parsedChunkDays = Number(process.env.EOD_CHUNK_DAYS);
+  const chunkDays = Number.isFinite(parsedChunkDays) && parsedChunkDays > 0
+    ? Math.min(Math.floor(parsedChunkDays), 2000)
+    : 2000;
   const ranges = [];
   let cursor = new Date(`${fromDate}T00:00:00.000Z`);
   const end = new Date(`${toDate}T00:00:00.000Z`);
 
   while (cursor <= end) {
     const chunkStart = new Date(cursor);
-    const chunkEnd = new Date(cursor);
-    chunkEnd.setUTCFullYear(chunkEnd.getUTCFullYear() + 5);
-    chunkEnd.setUTCDate(chunkEnd.getUTCDate() - 1);
+    const chunkEnd = addDays(chunkStart, chunkDays - 1);
 
     if (chunkEnd > end) {
       chunkEnd.setTime(end.getTime());
@@ -475,6 +472,9 @@ async function fetchEodByMasterIdRangeChunked({
   toDate,
   exchange = "NSE",
   symbol,
+  includeLastStoredDate = false,
+  latestStoredDateOverride = undefined,
+  skipDerived = false,
 }) {
   if (!master_id || !symboltoken || !fromDate || !toDate || !symbol) {
     throw new Error("master_id, symboltoken, fromDate, toDate are required");
@@ -486,15 +486,20 @@ async function fetchEodByMasterIdRangeChunked({
     throw new Error("fromDate must be less than or equal to toDate");
   }
 
-  const latestStoredDate = await eodRepo.getLatestTradeDateByMasterId(master_id);
+  const latestStoredRaw =
+    latestStoredDateOverride !== undefined
+      ? latestStoredDateOverride
+      : await eodRepo.getLatestTradeDateByMasterId(master_id);
+  const latestStoredDate = latestStoredRaw ? toIsoDateOnly(latestStoredRaw) : null;
   let effectiveFrom = fromDate;
 
   if (latestStoredDate) {
-    const latestStoredDateIso = toIsoDateOnly(latestStoredDate);
-    const nextMissingDate = addDays(new Date(`${latestStoredDateIso}T00:00:00.000Z`), 1);
-    const nextMissingDateIso = toIsoDateOnly(nextMissingDate);
-    if (nextMissingDateIso > effectiveFrom) {
-      effectiveFrom = nextMissingDateIso;
+    const resumeDate = includeLastStoredDate
+      ? new Date(`${latestStoredDate}T00:00:00.000Z`)
+      : addDays(new Date(`${latestStoredDate}T00:00:00.000Z`), 1);
+    const resumeDateIso = resumeDate.toISOString().slice(0, 10);
+    if (resumeDateIso > effectiveFrom) {
+      effectiveFrom = resumeDateIso;
     }
   }
 
@@ -505,30 +510,80 @@ async function fetchEodByMasterIdRangeChunked({
       chunks: [],
       latestStoredDate,
       effectiveFromDate: effectiveFrom,
+      failedChunks: 0,
       message: "No new EOD range left to fetch",
     };
   }
 
-  const ranges = buildFiveYearDateRanges(effectiveFrom, toDate);
+  const pendingRanges = buildFiveYearDateRanges(effectiveFrom, toDate);
   const savedCandles = [];
   const chunks = [];
+  let failedChunks = 0;
 
-  for (const range of ranges) {
-    const response = await smartApiPriceService.getHistoricalCandleData({
-      exchange,
-      symboltoken,
-      interval: "ONE_DAY",
-      fromdate: toSmartApiDate(range.fromDate, "09:15"),
-      todate: toSmartApiDate(range.toDate, "15:30"),
-    });
+  while (pendingRanges.length) {
+    const range = pendingRanges.shift();
+    let response = null;
+    let chunkErr = null;
 
-    if (!response || !Array.isArray(response.data)) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        response = await smartApiPriceService.getHistoricalCandleData({
+          exchange,
+          symboltoken,
+          interval: "ONE_DAY",
+          fromdate: toSmartApiDate(range.fromDate, "09:15"),
+          todate: toSmartApiDate(range.toDate, "15:30"),
+        });
+
+        if (response && response.status !== false && Array.isArray(response.data)) {
+          chunkErr = null;
+          break;
+        }
+        chunkErr = new Error(response?.message || "Invalid/empty SmartAPI candle payload");
+      } catch (err) {
+        chunkErr = err;
+        const msg = String(err?.message || "");
+        if (/AG8001|AG8002|Invalid Token|No valid token|Token expired|TOTP/i.test(msg)) {
+          throw err;
+        }
+      }
+
+      if (attempt < 2) {
+        const msg = String(chunkErr?.message || "");
+        const isRateLimit =
+          msg.includes("429") ||
+          msg.includes("403") ||
+          /rate|exceed|many/i.test(msg);
+        if (isRateLimit && attempt === 1) {
+          // Break early on repeated 403/429 so outer job performs 60s-300s cooldown
+          break;
+        }
+        await sleep((isRateLimit ? 10000 : 1500) * (attempt + 1));
+      }
+    }
+
+    if (chunkErr || !response || response.status === false || !Array.isArray(response.data)) {
+      failedChunks += 1;
       chunks.push({
         fromDate: range.fromDate,
         toDate: range.toDate,
         fetched: 0,
+        failed: true,
+        error: chunkErr?.message || "Chunk fetch failed",
       });
-      continue;
+      console.warn(
+        `Stopping chunks for master_id=${master_id}, symbol=${symbol} at ${range.fromDate}..${range.toDate} to avoid mid-history gap: ${chunkErr?.message || "failed"}`,
+      );
+      const errText = String(chunkErr?.message || "");
+      const isRateLimitFail =
+        errText.includes("403") || errText.includes("429") || /rate|exceed|many/i.test(errText);
+      if ((savedCandles.length === 0 || isRateLimitFail) && chunkErr) {
+        if (savedCandles.length) {
+          await refreshDerivedMetricsForMasterId(master_id);
+        }
+        throw chunkErr;
+      }
+      break;
     }
 
     const chunkCandles = [];
@@ -570,9 +625,37 @@ async function fetchEodByMasterIdRangeChunked({
       toDate: range.toDate,
       fetched: chunkCandles.length,
     });
+
+    // Guard against SmartAPI per-request candle truncation (500 or ~2000 cap)
+    if (chunkCandles.length > 0 && (response.data.length === 500 || response.data.length >= 1950)) {
+      let minIso = null;
+      let maxIso = null;
+      for (const c of chunkCandles) {
+        const iso = toIsoDateOnly(c.date);
+        if (!minIso || iso < minIso) minIso = iso;
+        if (!maxIso || iso > maxIso) maxIso = iso;
+      }
+      const rangeDays = Math.floor(
+        (new Date(`${range.toDate}T00:00:00.000Z`).getTime() -
+          new Date(`${range.fromDate}T00:00:00.000Z`).getTime()) /
+          86400000,
+      );
+      if (rangeDays > 800 && minIso && maxIso) {
+        const gapTailStart = toIsoDateOnly(addDays(new Date(`${maxIso}T00:00:00.000Z`), 1));
+        const gapHeadEnd = toIsoDateOnly(addDays(new Date(`${minIso}T00:00:00.000Z`), -1));
+        if (maxIso < range.toDate && gapTailStart > range.fromDate && gapTailStart <= range.toDate) {
+          pendingRanges.unshift({ fromDate: gapTailStart, toDate: range.toDate });
+        } else if (
+          minIso > toIsoDateOnly(addDays(new Date(`${range.fromDate}T00:00:00.000Z`), 60)) &&
+          gapHeadEnd >= range.fromDate
+        ) {
+          pendingRanges.unshift({ fromDate: range.fromDate, toDate: gapHeadEnd });
+        }
+      }
+    }
   }
 
-  if (savedCandles.length) {
+  if (savedCandles.length && !skipDerived) {
     await refreshDerivedMetricsForMasterId(master_id);
   }
 
@@ -582,6 +665,7 @@ async function fetchEodByMasterIdRangeChunked({
     chunks,
     latestStoredDate,
     effectiveFromDate: effectiveFrom,
+    failedChunks,
   };
 }
 

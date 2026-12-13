@@ -2,6 +2,7 @@ require("dotenv").config();
 const fs = require("fs/promises");
 const path = require("path");
 const { pool, dbReady } = require("../config/db");
+const { classifyScrip } = require("../utils/scripClassifier");
 
 const RAW_DATA_DIR = path.resolve(__dirname, "../../rawData");
 const BATCH_SIZE = Number(process.env.RAWSTOCKS_SEED_BATCH_SIZE || 2000);
@@ -21,16 +22,28 @@ const normalizeRecord = (record = {}) => {
   const token = String(record.token || "").trim() || null;
   const symbol = String(record.symbol || "").trim();
   const name = String(record.name || "").trim();
-  const exchSeg = String(record.exch_seg || record.exchange || "").trim();
+  const exchSeg = String(record.exch_seg || record.exchange || "").trim().toUpperCase();
 
   if (!symbol || !name || !exchSeg) return null;
+
+  const instrumentType = String(record.instrumenttype ?? "").trim();
+  const classified = classifyScrip({
+    token,
+    symbol,
+    name,
+    exchSeg,
+    instrumentType,
+  });
 
   return {
     token,
     symbol,
     name,
     exch_seg: exchSeg,
-    instrumenttype: String(record.instrumenttype || "EQ").trim() || "EQ",
+    instrumenttype: instrumentType,
+    asset_class: classified.assetClass,
+    series: classified.series,
+    is_tradable_candidate: classified.isTradableCandidate,
     lotsize: toInt(record.lotsize, 1),
     tick_size: toNullableNumber(record.tick_size),
     status: token ? "pending" : "missing_token",
@@ -52,6 +65,9 @@ const UPSERT_COLUMNS = [
   "name",
   "exch_seg",
   "instrumenttype",
+  "asset_class",
+  "series",
+  "is_tradable_candidate",
   "lotsize",
   "tick_size",
   "status",
@@ -61,8 +77,15 @@ const UPSERT_COLUMNS = [
 const upsertBatch = async (client, rows) => {
   if (!rows.length) return;
 
+  const deduped = new Map();
+  for (const r of rows) {
+    if (r.token) deduped.set(`${r.exch_seg}:${r.token}`, r);
+  }
+  const uniqueRows = Array.from(deduped.values());
+  if (!uniqueRows.length) return;
+
   const values = [];
-  const tuples = rows.map((r, rowIdx) => {
+  const tuples = uniqueRows.map((r, rowIdx) => {
     const offset = rowIdx * UPSERT_COLUMNS.length;
     values.push(
       r.token,
@@ -70,30 +93,40 @@ const upsertBatch = async (client, rows) => {
       r.name,
       r.exch_seg,
       r.instrumenttype,
+      r.asset_class,
+      r.series,
+      r.is_tradable_candidate,
       r.lotsize,
       r.tick_size,
       r.status,
       r.security_code,
     );
-    return `($${offset + 1},$${offset + 2},$${offset + 3},$${offset + 4},$${offset + 5},$${offset + 6},$${offset + 7},$${offset + 8},$${offset + 9})`;
+    const placeholders = UPSERT_COLUMNS.map((_, idx) => `$${offset + idx + 1}`).join(",");
+    return `(${placeholders})`;
   });
 
   await client.query(
     `
       INSERT INTO rawstocks (
-        token, symbol, name, exch_seg, instrumenttype, lotsize, tick_size, status, security_code
+        ${UPSERT_COLUMNS.join(", ")}, last_synced_at
       )
-      VALUES ${tuples.join(",")}
-      ON CONFLICT (token)
+      VALUES ${tuples.map((t) => t.replace(/\)$/, ", NOW())")).join(",")}
+      ON CONFLICT (exch_seg, token) WHERE token IS NOT NULL
       DO UPDATE SET
         symbol = EXCLUDED.symbol,
         name = EXCLUDED.name,
-        exch_seg = EXCLUDED.exch_seg,
         instrumenttype = EXCLUDED.instrumenttype,
+        asset_class = EXCLUDED.asset_class,
+        series = EXCLUDED.series,
+        is_tradable_candidate = EXCLUDED.is_tradable_candidate,
         lotsize = EXCLUDED.lotsize,
         tick_size = EXCLUDED.tick_size,
-        status = EXCLUDED.status,
-        security_code = EXCLUDED.security_code
+        status = CASE
+          WHEN rawstocks.status IN ('approved', 'rejected') THEN rawstocks.status
+          ELSE EXCLUDED.status
+        END,
+        security_code = EXCLUDED.security_code,
+        last_synced_at = NOW()
     `,
     values,
   );
@@ -140,8 +173,6 @@ async function seedFromRawDataFiles() {
       }
     }
     console.log(`Rawstocks seeded successfully: ${totalProcessed}`);
-  } catch (err) {
-    throw err;
   } finally {
     client.release();
     await pool.end();

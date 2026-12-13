@@ -1,6 +1,7 @@
 const { pool } = require("../config/db");
 const { toNumber, syncSerialSequence } = require("./common");
 const { normalizeSymbolForMatch, normalizeNameForMatch, TRAILING_SYMBOL_SUFFIX_PATTERN } = require("../utils/stockSymbolMatch");
+const { toIstDateKey } = require("../utils/Mthods.utils");
 
 const parseHistoryRange = (value) => {
   const historyRange = String(value ?? "").trim();
@@ -31,11 +32,7 @@ const normalizeMaster = (row = {}) => ({
   ...parseHistoryRange(row.history_range),
 });
 
-const safeDateOrNull = (value) => {
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
-};
+const safeDateOrNull = (value) => toIstDateKey(value);
 
 const create = async (payload, db = pool) => {
   const params = [

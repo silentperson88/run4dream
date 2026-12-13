@@ -141,25 +141,31 @@ class SmartApiPriceService {
         },
       });
 
-      if (!response.success && response.errorCode === "AG8001") {
+      const errCode = String(response?.errorcode ?? response?.errorCode ?? "").toUpperCase();
+      if (!response?.success && errCode === "AG8001") {
         await tokenService.inactivateToken(accessToken.id);
         throw new Error("Token expired. Please regenerate it.");
+      }
+      if (response?.status !== true && response?.success !== true) {
+        throw new Error(
+          `SmartAPI market data error${errCode ? ` (${errCode})` : ""}${response?.status ? ` [status=${response.status}]` : ""}: ${response?.message || "request failed"}`,
+        );
       }
 
       return response;
     });
   }
 
-  getLTP(tokenIds) {
-    return this.getMarketData("LTP", tokenIds, "NSE");
+  getLTP(tokenIds, exchange = "NSE") {
+    return this.getMarketData("LTP", tokenIds, exchange);
   }
 
-  getOHLC(tokenIds) {
-    return this.getMarketData("OHLC", tokenIds, "NSE");
+  getOHLC(tokenIds, exchange = "NSE") {
+    return this.getMarketData("OHLC", tokenIds, exchange);
   }
 
-  getFULL(tokenIds) {
-    return this.getMarketData("FULL", tokenIds, "NSE");
+  getFULL(tokenIds, exchange = "NSE") {
+    return this.getMarketData("FULL", tokenIds, exchange);
   }
 
   async getHistoricalCandleData({
@@ -183,9 +189,19 @@ class SmartApiPriceService {
         todate,
       });
 
-      if (!response.success && response.errorCode === "AG8001") {
+      const errCode = String(response?.errorcode ?? response?.errorCode ?? "").toUpperCase();
+      if (!response?.success && errCode === "AG8001") {
         await tokenService.inactivateToken(accessToken.id);
         throw new Error("Token expired. Please regenerate it.");
+      }
+      if (response?.status !== true && response?.success !== true) {
+        throw new Error(
+          `SmartAPI historical error${errCode ? ` (${errCode})` : ""}${response?.status ? ` [status=${response.status}]` : ""}: ${response?.message || "request failed"}`,
+        );
+      }
+
+      if (response.data === null && !errCode) {
+        response.data = [];
       }
 
       return response;

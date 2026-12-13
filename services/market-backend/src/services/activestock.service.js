@@ -22,7 +22,14 @@ exports.addStock = async (stockData, db) => {
 };
 
 exports.getActiveStocks = async (page = 1, limit = 50, search = "", options = {}) => {
-  const rows = await activeStocksRepo.listActive({ page, limit, search });
+  const rows = await activeStocksRepo.listActive({
+    page,
+    limit,
+    search,
+    tier: options?.tier || "",
+    capCategory: options?.capCategory || "",
+    algoOnly: options?.algoOnly || false,
+  });
   const asOfDate = options?.asOfDate || null;
   if (!asOfDate) return rows;
 

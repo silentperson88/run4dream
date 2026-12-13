@@ -4,6 +4,7 @@ const cors = require("cors");
 const { startMarketScheduler } = require("./schedulers/market.scheduler");
 const { startFundamentalsScheduler } = require("./schedulers/fundamentals.scheduler");
 const { startIpoGmpScheduler } = require("./schedulers/ipoGmp.scheduler");
+const { startWarehouseScheduler } = require("./schedulers/warehouse.scheduler");
 
 const app = express();
 
@@ -32,6 +33,9 @@ async function bootstrap() {
   // }
   if ((process.env.IPO_GMP_SCHEDULER_ENABLED || "true").toLowerCase() === "true") {
     startIpoGmpScheduler();
+  }
+  if ((process.env.WAREHOUSE_CRON_ENABLED || "false").toLowerCase() === "true") {
+    startWarehouseScheduler();
   }
 }
 

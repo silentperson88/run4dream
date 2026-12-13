@@ -8,9 +8,17 @@ exports.getActiveStocksList = async (req, res) => {
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit || req.query.pageSize, 10) || 50;
     const search = String(req.query.search || req.query.searchValue || "");
+    const tier = String(req.query.tier || "");
+    const capCategory = String(req.query.capCategory || "");
+    const algoOnly = String(req.query.algoOnly || "").toLowerCase() === "true";
     const asOfDate = getAsOfDateFromRequest(req);
 
-    const result = await activeStockService.getActiveStocks(page, limit, search, { asOfDate });
+    const result = await activeStockService.getActiveStocks(page, limit, search, {
+      asOfDate,
+      tier,
+      capCategory,
+      algoOnly,
+    });
 
     return response(res, 200, "Active stocks fetched successfully", result);
   } catch (error) {

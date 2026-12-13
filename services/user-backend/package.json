@@ -9,7 +9,7 @@
     "migrate": "node src/db/migrate.js",
     "seeder": "node scripts/seed.js",
     "seed:portfolio-types": "node scripts/seed.js",
-    "say:demo": "node scripts/say-demo.js"
+    "create-user": "node scripts/create-user.js"
   },
   "dependencies": {
     "bcrypt": "^6.0.0",

@@ -36,6 +36,19 @@ const normalizeActiveStock = (row = {}) => ({
   week52Low: toNumber(row.week52_low),
   week52High: toNumber(row.week52_high),
   security_code: row.security_code,
+  universe_tier: row.universe_tier || null,
+  exchange_status: row.exchange_status || null,
+  is_etf: row.is_etf === undefined ? undefined : Boolean(row.is_etf),
+  market_cap_category: row.market_cap_category || "UNKNOWN",
+  market_cap_cr: row.market_cap_cr == null ? null : toNumber(row.market_cap_cr),
+  avg_daily_turnover_20d:
+    row.avg_daily_turnover_20d == null ? null : toNumber(row.avg_daily_turnover_20d),
+  traded_days_20d:
+    row.traded_days_20d == null ? null : Number(row.traded_days_20d),
+  is_algo_tradable:
+    row.is_algo_tradable === undefined ? undefined : Boolean(row.is_algo_tradable),
+  eod_history_status: row.eod_history_status || null,
+  screener_status: row.screener_status || "PENDING",
   master_is_active:
     row.master_is_active === undefined ? undefined : Boolean(row.master_is_active),
   ...parseHistoryRange(row.history_range),
@@ -157,7 +170,7 @@ const getBySecurityCode = async (securityCode, db = pool) => {
   return rows[0] ? normalizeActiveStock(rows[0]) : null;
 };
 
-const listActive = async ({ page, limit, search = "" } = {}, db = pool) => {
+const listActive = async ({ page, limit, search = "", tier = "", capCategory = "", algoOnly = false } = {}, db = pool) => {
   const queryValues = [];
   const where = ["sm.is_active = TRUE"];
 
@@ -169,19 +182,56 @@ const listActive = async ({ page, limit, search = "" } = {}, db = pool) => {
     );
   }
 
+  if (tier && String(tier).trim() && String(tier).trim().toUpperCase() !== "ALL") {
+    queryValues.push(String(tier).trim().toUpperCase());
+    where.push(`UPPER(COALESCE(sm.universe_tier, 'CORE_EQUITY')) = $${queryValues.length}`);
+  }
+
+  if (capCategory && String(capCategory).trim() && String(capCategory).trim().toUpperCase() !== "ALL") {
+    queryValues.push(String(capCategory).trim().toUpperCase());
+    where.push(`UPPER(COALESCE(sm.market_cap_category, 'UNKNOWN')) = $${queryValues.length}`);
+  }
+
+  if (algoOnly === true || String(algoOnly).toLowerCase() === "true") {
+    where.push("sm.is_algo_tradable = TRUE");
+  }
+
   const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+  const masterSelectCols = `
+          sm.is_active AS master_is_active,
+          sm.history_range,
+          sm.universe_tier,
+          sm.exchange_status,
+          sm.is_etf,
+          sm.market_cap_category,
+          sm.market_cap_cr,
+          sm.avg_daily_turnover_20d,
+          sm.traded_days_20d,
+          sm.is_algo_tradable,
+          sm.eod_history_status,
+          sm.screener_status
+  `;
+  const orderSql = `
+        ORDER BY
+          CASE COALESCE(sm.universe_tier, 'CORE_EQUITY')
+            WHEN 'CORE_EQUITY' THEN 0
+            WHEN 'ETF' THEN 1
+            ELSE 2
+          END ASC,
+          sm.market_cap_cr DESC NULLS LAST,
+          a.added_at DESC
+  `;
 
   if (!page || !limit) {
     const { rows } = await db.query(
       `
         SELECT
           a.*,
-          sm.is_active AS master_is_active,
-          sm.history_range
+          ${masterSelectCols}
         FROM active_stock a
         LEFT JOIN stock_master sm ON sm.id = a.master_id
         ${whereClause}
-        ORDER BY a.added_at DESC
+        ${orderSql}
       `,
       queryValues,
     );
@@ -198,12 +248,11 @@ const listActive = async ({ page, limit, search = "" } = {}, db = pool) => {
     `
       SELECT
         a.*,
-        sm.is_active AS master_is_active,
-        sm.history_range
+        ${masterSelectCols}
       FROM active_stock a
       LEFT JOIN stock_master sm ON sm.id = a.master_id
       ${whereClause}
-      ORDER BY a.added_at DESC
+      ${orderSql}
       LIMIT $${limitIdx} OFFSET $${offsetIdx}
     `,
     queryValues,

@@ -30,6 +30,15 @@ const toNumberOrNull = (value) => {
   return Number.isFinite(parsed) ? parsed : null;
 };
 
+const classifyMarketCap = (capCr) => {
+  const cap = Number(capCr);
+  if (!Number.isFinite(cap) || cap <= 0) return "UNKNOWN";
+  if (cap >= 20000) return "LARGE_CAP";
+  if (cap >= 5000) return "MID_CAP";
+  if (cap >= 500) return "SMALL_CAP";
+  return "MICRO_CAP";
+};
+
 const buildOverviewRow = (snapshot, master) => {
   const companyInfo = snapshot?.company_info || {};
   const summary = snapshot?.summary || {};
@@ -51,7 +60,6 @@ const buildOverviewRow = (snapshot, master) => {
     pros: Array.isArray(summary?.pros) ? summary.pros : [],
     cons: Array.isArray(summary?.cons) ? summary.cons : [],
     links: Array.isArray(companyInfo?.links) ? companyInfo.links : [],
-    source_payload: snapshot || {},
   };
 };
 
@@ -103,15 +111,14 @@ const upsertOverview = async (snapshot, master) => {
         pros,
         cons,
         links,
-        source_payload,
         last_updated_at,
         updated_at
       )
       VALUES (
         $1,$2,$3,$4,$5,$6,
         $7,$8,$9,$10,$11,$12,
-        $13,$14,$15,$16::jsonb,$17::jsonb,$18::jsonb,$19::jsonb,
-        $20,$21
+        $13,$14,$15,$16::jsonb,$17::jsonb,$18::jsonb,
+        $19,$20
       )
       ON CONFLICT (master_id)
       DO UPDATE SET
@@ -132,7 +139,6 @@ const upsertOverview = async (snapshot, master) => {
         pros = EXCLUDED.pros,
         cons = EXCLUDED.cons,
         links = EXCLUDED.links,
-        source_payload = EXCLUDED.source_payload,
         last_updated_at = EXCLUDED.last_updated_at,
         updated_at = EXCLUDED.updated_at
       RETURNING id
@@ -156,11 +162,24 @@ const upsertOverview = async (snapshot, master) => {
       JSON.stringify(overview.pros),
       JSON.stringify(overview.cons),
       JSON.stringify(overview.links),
-      JSON.stringify(overview.source_payload),
       snapshot?.last_updated_at || snapshot?.updated_at || new Date(),
       new Date(),
     ],
   );
+
+  if (overview.market_cap !== null && overview.market_cap > 0) {
+    await pool.query(
+      `
+        UPDATE stock_master
+        SET
+          market_cap_cr = $2,
+          market_cap_category = $3,
+          updated_at = NOW()
+        WHERE id = $1
+      `,
+      [Number(master.id), overview.market_cap, classifyMarketCap(overview.market_cap)],
+    );
+  }
 
   return rows[0] || null;
 };
@@ -186,6 +205,11 @@ const loadSnapshots = async () => {
       FROM stock_screener_fundamentals sf
       INNER JOIN stock_master sm ON sm.id = sf.master_id
       WHERE sm.is_active = TRUE
+        AND (
+          UPPER(COALESCE(sm.screener_status, '')) = 'VALID'
+          OR sf.company IS NOT NULL
+          OR sf.summary <> '{}'::jsonb
+        )
       ORDER BY sf.master_id ASC, sf.id ASC
     `,
   );
@@ -246,15 +270,23 @@ const run = async () => {
   });
 };
 
-run()
-  .catch((error) => {
-    console.error("Fatal overview worker error:", error?.message || error);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    try {
-      await pool.end();
-    } catch (error) {
-      console.error("Pool shutdown warning:", error?.message || error);
-    }
-  });
+if (require.main === module) {
+  run()
+    .catch((error) => {
+      console.error("Fatal overview worker error:", error?.message || error);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      try {
+        await pool.end();
+      } catch (error) {
+        console.error("Pool shutdown warning:", error?.message || error);
+      }
+      process.exit(process.exitCode || 0);
+    });
+}
+
+module.exports = {
+  upsertOverview,
+  classifyMarketCap,
+};

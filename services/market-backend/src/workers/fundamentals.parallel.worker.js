@@ -1,6 +1,7 @@
 require("dotenv").config();
 require("../config/db");
 
+const { pool } = require("../config/db");
 const stockFundamentalsService = require("../services/stockFundamental.service");
 const activeStockService = require("../services/activestock.service");
 const stockMasterService = require("../services/stockMaster.service");
@@ -14,6 +15,9 @@ const {
 } = require("../services/fundamentalsScrape.service");
 const { analyzeScreenerHtmlRendered } = require("../services/screenerHtmlRendered.service");
 const { buildMappedFundamentals } = require("../services/fundamentalsMapper.service");
+const { upsertOverview } = require("./fundamentals.overview.worker");
+const { processCandidate: processQuarterlyCandidate } = require("./fundamentals.quarterly.worker");
+const { processCandidate: processSplitCandidate } = require("./fundamentals.split.all.worker");
 
 const FAST_CONCURRENCY = Math.max(
   1,
@@ -44,15 +48,20 @@ const runtime = {
   token: readArg("token"),
   symbol: readArg("symbol"),
   mode: (readArg("mode") || "pending").toLowerCase(),
+  tier: String(readArg("tier") || "CORE_EQUITY,SME_T2T_WATCH").toUpperCase(),
+  limit: Math.max(0, Number(readArg("limit") || 0)),
+  chunkSize: Math.max(10, Math.min(500, Number(readArg("chunk-size") || CANDIDATE_LIMIT || 200))),
+  shards: Math.max(1, Number(readArg("shards") || 1)),
+  shardIndex: Math.max(0, Number(readArg("shard-index") || 0)),
+  drain: hasFlag("drain"),
   once: hasFlag("once", "single", "test"),
   force: hasFlag("force", "override"),
   concurrency: Math.max(1, Number(readArg("concurrency") || FAST_CONCURRENCY)),
   waitUntil: (readArg("wait-until") || "domcontentloaded").toLowerCase(),
 };
 
-runtime.singleMode = Boolean(
-  runtime.masterId || runtime.token || runtime.symbol || runtime.once,
-);
+runtime.hasExplicitTarget = Boolean(runtime.masterId || runtime.token || runtime.symbol);
+runtime.singleMode = Boolean(runtime.hasExplicitTarget || runtime.once || runtime.limit > 0);
 
 const processedMasterIds = new Set();
 
@@ -105,36 +114,54 @@ const updateMasterFundamentalsStatus = async (masterId, payload = {}) => {
   }
 };
 
+const tierPriority = (row) => {
+  const tier = String(row?.universe_tier || "CORE_EQUITY").toUpperCase();
+  if (tier === "CORE_EQUITY") return String(row?.exchange || "").toUpperCase() === "NSE" ? 0 : 1;
+  if (tier === "SME_T2T_WATCH") return 2;
+  return 3;
+};
+
+const isTierAllowedForScreener = (row) => {
+  const tier = String(row?.universe_tier || "CORE_EQUITY").toUpperCase();
+  if (tier === "EXCLUDED") return false;
+  if (runtime.tier === "ALL") return true;
+  const allowed = new Set(runtime.tier.split(",").map((s) => s.trim()).filter(Boolean));
+  return allowed.has(tier);
+};
+
 const fetchCandidatesFromDb = async (_mode = "pending", limit = CANDIDATE_LIMIT) => {
   const masters = await stockMasterService.getAllMasterStocks();
-  const candidates = masters.filter(
-    (m) =>
-      !processedMasterIds.has(String(m.id)) &&
-      (runtime.force ? m?.is_active === true : stockMasterService.canFetchScreener(m)),
-  );
+  const candidates = masters
+    .filter(
+      (m) =>
+        !processedMasterIds.has(String(m.id)) &&
+        (runtime.shards <= 1 || Number(m.id) % runtime.shards === runtime.shardIndex) &&
+        isTierAllowedForScreener(m) &&
+        (runtime.force ? m?.is_active === true : stockMasterService.canFetchScreener(m)),
+    )
+    .sort((a, b) => {
+      const pa = tierPriority(a);
+      const pb = tierPriority(b);
+      if (pa !== pb) return pa - pb;
+      return Number(a.id) - Number(b.id);
+    });
 
+  const sliced = candidates.slice(0, limit);
   const activeStocks = await activeStockService.getActiveStocksByMasterIds(
-    candidates.map((m) => m.id),
+    sliced.map((m) => m.id),
   );
   const activeByMaster = new Map(
     activeStocks.map((a) => [String(a.master_id), String(a.id)]),
   );
 
-  const out = [];
-  for (const m of candidates) {
-    if (out.length >= limit) break;
-
-    out.push({
-      master_id: String(m.id),
-      active_stock_id: activeByMaster.get(String(m.id)) || null,
-      name: m.name || null,
-      symbol: m.symbol || null,
-      screener_url: m.screener_url || null,
-      security_code: m.security_code || null,
-    });
-  }
-
-  return out;
+  return sliced.map((m) => ({
+    master_id: String(m.id),
+    active_stock_id: activeByMaster.get(String(m.id)) || null,
+    name: m.name || null,
+    symbol: m.symbol || null,
+    screener_url: m.screener_url || null,
+    security_code: m.security_code || null,
+  }));
 };
 
 const fetchSingleCandidate = async () => {
@@ -283,7 +310,12 @@ const processCandidate = async (payload, browser, position, total, stats) => {
       }
     }
 
-    await upsertFundamentals(payload, data);
+    const savedSnapshot = await upsertFundamentals(payload, data);
+    if (master && savedSnapshot) {
+      await upsertOverview(savedSnapshot, master);
+      await processQuarterlyCandidate(master, savedSnapshot);
+      await processSplitCandidate(master, savedSnapshot);
+    }
 
     if (masterId && fallbackUsed && selectedUrl && selectedUrl !== screenerUrl) {
       await stockMasterService.updateMasterStock(masterId, {
@@ -325,9 +357,12 @@ const createBrowserPool = async (size) => {
 
 const runBatchOnce = async () => {
   const stats = { done: 0, failed: 0 };
-  const candidates = runtime.singleMode
+  const candidates = runtime.hasExplicitTarget
     ? await fetchSingleCandidate()
-    : await fetchCandidatesFromDb(runtime.mode, CANDIDATE_LIMIT);
+    : await fetchCandidatesFromDb(
+        runtime.mode,
+        runtime.limit > 0 ? runtime.limit : runtime.once ? 1 : runtime.chunkSize,
+      );
 
   if (!candidates.length) {
     if (runtime.singleMode) {
@@ -389,13 +424,24 @@ const runWorker = async () => {
     }
 
     if (!didWork) {
+      if (runtime.drain) {
+        console.log("[fundamentals-fast] Drain complete: no pending candidates left.");
+        return;
+      }
       await sleep(IDLE_DELAY_MS);
       continue;
     }
   }
 };
 
-runWorker().catch((err) => {
-  console.error("Fundamentals fast worker crashed", err);
-  process.exit(1);
-});
+runWorker()
+  .catch((err) => {
+    console.error("Fundamentals fast worker crashed", err);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    await pool.end().catch(() => {});
+    if (runtime.singleMode || runtime.drain) {
+      process.exit(process.exitCode || 0);
+    }
+  });

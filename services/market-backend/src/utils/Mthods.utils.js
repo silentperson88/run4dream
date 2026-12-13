@@ -33,8 +33,32 @@ exports.toSmartApiDate = (date, time = "09:15") => {
   return `${date} ${time}`;
 };
 
+const toIstDateKey = (value) => {
+  if (!value) return null;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+      return trimmed.slice(0, 10);
+    }
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  return year && month && day ? `${year}-${month}-${day}` : null;
+};
+
+exports.toIstDateKey = toIstDateKey;
+
 exports.normalizeEodDate = (timestamp) => {
-  const d = new Date(timestamp);
-  d.setHours(0, 0, 0, 0);
-  return d;
+  const dateKey = toIstDateKey(timestamp);
+  if (!dateKey) return new Date(NaN);
+  return new Date(`${dateKey}T00:00:00.000Z`);
 };

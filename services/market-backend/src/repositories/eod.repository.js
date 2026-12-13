@@ -1,4 +1,5 @@
 let defaultPool = null;
+const { toIstDateKey } = require("../utils/Mthods.utils");
 
 const getDefaultPool = () => {
   if (!defaultPool) {
@@ -50,12 +51,10 @@ const MARKET_SNAPSHOT_COLUMNS = `
 `;
 
 const upsertDailyCandle = async (doc, db = getDefaultPool()) => {
-  const d = new Date(doc.date);
-  if (Number.isNaN(d.getTime())) {
+  const tradeDate = toIstDateKey(doc.date);
+  if (!tradeDate) {
     throw new Error("Invalid EOD date");
   }
-
-  const tradeDate = d.toISOString().slice(0, 10);
   const symbol = normalizeSymbol(doc.symbol);
 
   const { rows } = await db.query(
@@ -98,9 +97,13 @@ const upsertDailyCandle = async (doc, db = getDefaultPool()) => {
       DO UPDATE SET
         symbol = EXCLUDED.symbol,
         exchange = EXCLUDED.exchange,
-        open = COALESCE(eod.open, EXCLUDED.open),
+        open = COALESCE(NULLIF(eod.open, 0), EXCLUDED.open),
         high = GREATEST(eod.high, EXCLUDED.high),
-        low = LEAST(eod.low, EXCLUDED.low),
+        low = CASE
+          WHEN COALESCE(eod.low, 0) <= 0 THEN EXCLUDED.low
+          WHEN COALESCE(EXCLUDED.low, 0) <= 0 THEN eod.low
+          ELSE LEAST(eod.low, EXCLUDED.low)
+        END,
         close = EXCLUDED.close,
         ltp = COALESCE(EXCLUDED.ltp, eod.ltp),
         volume = GREATEST(eod.volume, EXCLUDED.volume),
@@ -128,6 +131,94 @@ const upsertDailyCandle = async (doc, db = getDefaultPool()) => {
   );
 
   return rows[0] ? normalizeEod(rows[0]) : null;
+};
+
+const upsertDailyCandlesBulk = async (docs = [], db = getDefaultPool()) => {
+  if (!Array.isArray(docs) || !docs.length) return 0;
+
+  const deduped = new Map();
+  for (const doc of docs) {
+    const trade_date = toIstDateKey(doc.date);
+    if (!trade_date) continue;
+    const master_id = Number(doc.master_id);
+    if (!Number.isFinite(master_id) || master_id <= 0) continue;
+
+    deduped.set(`${master_id}:${trade_date}`, {
+      master_id,
+      symbol: normalizeSymbol(doc.symbol),
+      exchange: doc.exchange || "NSE",
+      trade_date,
+      open: Number(doc.open || 0),
+      high: Number(doc.high || 0),
+      low: Number(doc.low || 0),
+      close: Number(doc.close || 0),
+      adj_close: Number(doc.close || 0),
+      ltp: doc.ltp == null ? null : Number(doc.ltp),
+      volume: Math.max(0, Math.trunc(Number(doc.volume || 0))),
+      lower_circuit: doc.lower_circuit == null ? null : Number(doc.lower_circuit),
+      upper_circuit: doc.upper_circuit == null ? null : Number(doc.upper_circuit),
+      source: doc.source || "smartapi",
+    });
+  }
+
+  const rows = Array.from(deduped.values());
+  if (!rows.length) return 0;
+
+  const chunkSize = 1000;
+  let total = 0;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const payload = JSON.stringify(rows.slice(i, i + chunkSize));
+    const { rowCount } = await db.query(
+      `
+        INSERT INTO eod (
+          master_id, symbol, exchange, trade_date, open, high, low, close,
+          adj_close, ltp, volume, lower_circuit, upper_circuit, source, created_at, updated_at
+        )
+        SELECT
+          r.master_id, r.symbol, r.exchange, r.trade_date, r.open, r.high, r.low, r.close,
+          r.adj_close, r.ltp, r.volume, r.lower_circuit, r.upper_circuit, r.source, NOW(), NOW()
+        FROM jsonb_to_recordset($1::jsonb) AS r(
+          master_id bigint,
+          symbol varchar(64),
+          exchange varchar(8),
+          trade_date date,
+          open numeric,
+          high numeric,
+          low numeric,
+          close numeric,
+          adj_close numeric,
+          ltp numeric,
+          volume bigint,
+          lower_circuit numeric,
+          upper_circuit numeric,
+          source varchar(32)
+        )
+        ON CONFLICT (master_id, trade_date)
+        DO UPDATE SET
+          symbol = EXCLUDED.symbol,
+          exchange = EXCLUDED.exchange,
+          open = COALESCE(NULLIF(eod.open, 0), EXCLUDED.open),
+          high = GREATEST(eod.high, EXCLUDED.high),
+          low = CASE
+            WHEN COALESCE(eod.low, 0) <= 0 THEN EXCLUDED.low
+            WHEN COALESCE(EXCLUDED.low, 0) <= 0 THEN eod.low
+            ELSE LEAST(eod.low, EXCLUDED.low)
+          END,
+          close = EXCLUDED.close,
+          adj_close = EXCLUDED.close * COALESCE(eod.adj_factor, 1),
+          ltp = COALESCE(EXCLUDED.ltp, eod.ltp),
+          volume = GREATEST(eod.volume, EXCLUDED.volume),
+          lower_circuit = COALESCE(EXCLUDED.lower_circuit, eod.lower_circuit),
+          upper_circuit = COALESCE(EXCLUDED.upper_circuit, eod.upper_circuit),
+          source = EXCLUDED.source,
+          updated_at = NOW()
+      `,
+      [payload],
+    );
+    total += rowCount || 0;
+  }
+
+  return total;
 };
 
 const getLatestTradeDateByMasterId = async (masterId, db = getDefaultPool()) => {
@@ -620,6 +711,7 @@ module.exports = {
   normalizeEod,
   normalizeSymbol,
   upsertDailyCandle,
+  upsertDailyCandlesBulk,
   getLatestTradeDateByMasterId,
   getLatestTradeDatesByMasterIds,
   getLatestTradeDatesByMasterIdsAsOfDate,

@@ -12,7 +12,6 @@ const {
   getNewsApproachJob,
   requestStopNewsApproachJob,
 } = require("./newsIngest.service");
-const ttsService = require("./tts.service");
 
 const batchJobs = new Map();
 const DEFAULT_BATCH_GAP_MS = Number(process.env.NEWS_APPROACH_BATCH_GAP_MS || 250);

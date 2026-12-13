@@ -35,5 +35,6 @@ class QueueService {
   }
 }
 
-// singleton (VERY IMPORTANT)
-module.exports = new QueueService(5000);
+// singleton (respects SmartAPI rate limits: 3/s, 180/min, 5000/hr -> 900ms = ~3960 req/hr max)
+const intervalMs = Math.max(350, Number(process.env.SMARTAPI_QUEUE_INTERVAL_MS || 900));
+module.exports = new QueueService(intervalMs);

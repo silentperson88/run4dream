@@ -31,16 +31,4 @@ router.get(
   controller.getNewsItem,
 );
 
-router.post(
-  "/videos",
-  authMiddleware,
-  controller.createFullVideoRecord,
-);
-
-router.get(
-  "/videos",
-  authMiddleware,
-  controller.listFullVideos,
-);
-
 module.exports = router;

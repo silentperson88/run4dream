@@ -9,6 +9,7 @@ const activeStocksRepo = require("../repositories/activeStocks.repository");
 const stockMasterService = require("../services/stockMaster.service");
 const activeStockService = require("../services/activestock.service");
 const stockFundamentalsService = require("../services/stockFundamental.service");
+const { enrichUniverse } = require("../scripts/enrich-universe.script");
 
 const BATCH_SIZE = Math.max(1, Number(process.env.RAWSTOCKS_TO_MASTER_BATCH_SIZE || 500));
 
@@ -37,22 +38,22 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const ELIGIBLE_RAWSTOCKS_SQL = `
   SELECT
-    id, token, symbol, name, exch_seg, instrumenttype, lotsize, tick_size, status, security_code
+    id, token, symbol, name, exch_seg, instrumenttype, asset_class, series, lotsize, tick_size, status, security_code
   FROM public.rawstocks
   WHERE
     status = 'pending'
+    AND asset_class = 'EQUITY'
+    AND is_tradable_candidate = TRUE
     AND (
-      (exch_seg = 'NSE' AND instrumenttype = 'EQ'
-        AND (symbol LIKE '%-EQ' OR symbol LIKE '%-BE' OR symbol LIKE '%-SM'))
+      (exch_seg = 'NSE' AND series IN ('EQ', 'BE', 'SM', 'ST'))
       OR
-      (exch_seg = 'BSE' AND instrumenttype = 'EQ'
-        AND symbol NOT LIKE '%-RE'
-        AND symbol NOT LIKE '%-RE1'
-        AND symbol NOT LIKE '%-B'
+      (exch_seg = 'BSE'
         AND name NOT IN (
           SELECT name FROM public.rawstocks
-          WHERE exch_seg = 'NSE' AND instrumenttype = 'EQ'
-          AND (symbol LIKE '%-EQ' OR symbol LIKE '%-BE' OR symbol LIKE '%-SM')
+          WHERE exch_seg = 'NSE'
+            AND asset_class = 'EQUITY'
+            AND is_tradable_candidate = TRUE
+            AND series IN ('EQ', 'BE', 'SM', 'ST')
         ))
     )
   ORDER BY symbol ASC
@@ -192,17 +193,25 @@ const run = async () => {
       failed += 1;
     }
 
-    if (!runtime.once && i < targetRows.length - 1) {
-      await sleep(50);
+    if (!runtime.once && i < targetRows.length - 1 && (i + 1) % 250 === 0) {
+      await sleep(10);
     }
   }
 
+  console.log("Enriching stock_master universe tiers, ISINs, BSE groups & cap categories...");
+  const enrichRes = await enrichUniverse(pool);
   console.log(
-    `[rawstocks->master] complete | created=${created} skipped=${skipped} failed=${failed}`,
+    `[rawstocks->master] complete | created=${created} skipped=${skipped} failed=${failed} enriched=${enrichRes.enriched}`,
   );
 };
 
-run().catch((err) => {
-  console.error("rawstocks -> master worker crashed", err);
-  process.exit(1);
-});
+run()
+  .catch((err) => {
+    console.error("rawstocks -> master worker crashed", err);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    try {
+      await pool.end();
+    } catch (_) {}
+  });

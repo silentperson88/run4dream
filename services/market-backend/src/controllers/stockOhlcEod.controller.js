@@ -7,9 +7,10 @@ const {
 } = require("../services/stockOhlcEod.service");
 const masterService = require("../services/stockMaster.service");
 const { getAsOfDateFromRequest } = require("../utils/asOfDate.utils");
+const { toIstDateKey } = require("../utils/Mthods.utils");
 
 function toIsoDateOnly(value) {
-  return new Date(value).toISOString().slice(0, 10);
+  return toIstDateKey(value);
 }
 
 function getFetchedCoverage(candles = []) {

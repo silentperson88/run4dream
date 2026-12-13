@@ -49,6 +49,10 @@ const loadCandidates = async () => {
       FROM stock_screener_fundamentals sf
       INNER JOIN stock_master sm ON sm.id = sf.master_id
       WHERE sm.is_active = TRUE
+        AND (
+          UPPER(COALESCE(sm.screener_status, '')) = 'VALID'
+          OR sf.company IS NOT NULL
+        )
       ORDER BY sf.master_id ASC, sf.id ASC
     `,
   );
@@ -125,15 +129,22 @@ const run = async () => {
   });
 };
 
-run()
-  .catch((error) => {
-    console.error("Fatal quarterly worker error:", error?.message || error);
-    process.exitCode = 1;
-  })
-  .finally(async () => {
-    try {
-      await pool.end();
-    } catch (error) {
-      console.error("Pool shutdown warning:", error?.message || error);
-    }
-  });
+if (require.main === module) {
+  run()
+    .catch((error) => {
+      console.error("Fatal quarterly worker error:", error?.message || error);
+      process.exitCode = 1;
+    })
+    .finally(async () => {
+      try {
+        await pool.end();
+      } catch (error) {
+        console.error("Pool shutdown warning:", error?.message || error);
+      }
+      process.exit(process.exitCode || 0);
+    });
+}
+
+module.exports = {
+  processCandidate,
+};

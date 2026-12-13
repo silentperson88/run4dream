@@ -10,4 +10,5 @@ module.exports = (app) => {
   app.use(`${baseRoute}/redis`, require("./redis.route"));
   app.use(`${baseRoute}/historical-universe`, require("./historicalUniverse.route"));
   app.use(`${baseRoute}/stock-shorts`, require("./stockShorts.route"));
+  app.use(`${baseRoute}/indices`, require("./indexMarket.route"));
 };
