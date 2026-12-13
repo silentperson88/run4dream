@@ -4,6 +4,22 @@ const { createProxyMiddleware } = require("http-proxy-middleware");
 
 const app = express();
 
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", "*");
+  res.header(
+    "Access-Control-Allow-Methods",
+    "GET,HEAD,PUT,PATCH,POST,DELETE,OPTIONS",
+  );
+  res.header(
+    "Access-Control-Allow-Headers",
+    "Origin, X-Requested-With, Content-Type, Accept, Authorization",
+  );
+  if (req.method === "OPTIONS") {
+    return res.sendStatus(204);
+  }
+  return next();
+});
+
 app.use(
   "/api/v1/ticker",
   createProxyMiddleware({
@@ -32,4 +48,4 @@ app.use(
 );
 
 const port = Number(process.env.PORT || 8000);
-app.listen(port, () => console.log(`Gateway listening on ${port}`));
+app.listen(port, "0.0.0.0", () => console.log(`Gateway listening on ${port}`));

@@ -3,6 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
+    "start:all": "node scripts/run-services.mjs start",
     "dev:all": "node scripts/run-services.mjs dev",
     "dev:mixed": "node scripts/run-services.mjs mixed",
     "dev:market": "npm --prefix services/market-backend run dev",

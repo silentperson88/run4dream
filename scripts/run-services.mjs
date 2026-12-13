@@ -13,25 +13,25 @@ const serviceConfigs = [
     name: 'market-backend',
     cwd: path.join(rootDir, 'services', 'market-backend'),
     command: 'npm',
-    args: ['run', 'dev']
+    args: ['run', mode === 'start' ? 'start' : 'dev']
   },
   {
     name: 'user-backend',
     cwd: path.join(rootDir, 'services', 'user-backend'),
     command: 'npm',
-    args: ['run', 'dev']
+    args: ['run', mode === 'start' ? 'start' : 'dev']
   },
   {
     name: 'content-backend',
     cwd: path.join(rootDir, 'services', 'content-backend'),
     command: 'npm',
-    args: mode === 'mixed' ? ['run', 'start'] : ['run', 'dev']
+    args: ['run', mode === 'mixed' || mode === 'start' ? 'start' : 'dev']
   },
   {
     name: 'gateway',
     cwd: path.join(rootDir, 'gateway'),
     command: 'npm',
-    args: ['run', 'dev']
+    args: ['run', mode === 'start' ? 'start' : 'dev']
   }
 ]
 
