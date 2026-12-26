@@ -1,4 +1,5 @@
 const { fundamentalsMapping, cleanLabel, normalizeLabel } = require("../config/fundamentalsRow.mapping");
+const { normalizeLegacyPeersTable } = require("../utils/screenerPeers.util");
 
 const normalizeForMatch = (label) => normalizeLabel(cleanLabel(label || ""));
 
@@ -165,22 +166,8 @@ const mapProfitLossOtherDetails = (otherDetails = []) => {
 };
 
 const mapPeersTable = (peersNode = {}) => {
-  const table = peersNode?.main_table || {};
-  const headers = Array.isArray(table.headers) ? table.headers : [];
-  const rows = Array.isArray(table.rows) ? table.rows : [];
-  const firstHeader = headers[0];
-
-  return {
-    title: "Peers",
-    headers,
-    rows: rows.map((row) => headers.map((h, idx) => {
-      if (idx === 0 && row?.label !== undefined) return row.label;
-      if (row?.[h] !== undefined) return row[h];
-      if (idx === 0 && firstHeader && row?.[firstHeader] !== undefined) return row[firstHeader];
-      return null;
-    })),
-    table_class: table?.table_class || null,
-  };
+  const normalized = normalizeLegacyPeersTable(peersNode || {});
+  return normalized;
 };
 
 const mapMarketSnapshot = (companyInfo = {}) => {
@@ -225,9 +212,7 @@ const buildMappedFundamentals = (raw = {}) => ({
     pros: Array.isArray(raw?.analysis?.pros_cons?.pros) ? raw.analysis.pros_cons.pros : [],
     cons: Array.isArray(raw?.analysis?.pros_cons?.cons) ? raw.analysis.pros_cons.cons : [],
   },
-  peers: {
-    main_table: mapPeersTable(raw?.peers || {}),
-  },
+  peers: mapPeersTable(raw?.peers || {}),
   tables: {
     quarters: mapTable(raw?.quarters, fundamentalsMapping?.quarters?.rows || [], "Quarterly Results"),
     profit_loss: mapTable(raw?.profit_loss, fundamentalsMapping?.profit_loss?.rows || [], "Profit & Loss"),

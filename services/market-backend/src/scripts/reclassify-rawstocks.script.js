@@ -1,57 +1,14 @@
 require("dotenv").config();
-const fs = require("fs");
-const path = require("path");
 const { pool, dbReady } = require("../config/db");
-const { classifyScrip } = require("../utils/scripClassifier");
-
-const BSE_CSV_PATH = path.resolve(__dirname, "../../../../../BSE-NSE List/Equity.csv");
-const BSE_EXCLUDED_GROUPS = new Set(["Z", "ZP", "ZY", "P", "R", "Y"]);
-
-function parseCsvLine(line) {
-  const out = [];
-  let cur = "";
-  let inQ = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (ch === '"') {
-      inQ = !inQ;
-      continue;
-    }
-    if (ch === "," && !inQ) {
-      out.push(cur.trim());
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  out.push(cur.trim());
-  return out;
-}
-
-function loadBseMetaMap() {
-  const map = new Map();
-  if (!fs.existsSync(BSE_CSV_PATH)) {
-    console.warn(`BSE Equity.csv not found at ${BSE_CSV_PATH}; skipping BSE CSV filter.`);
-    return map;
-  }
-  const lines = fs.readFileSync(BSE_CSV_PATH, "utf8").split(/\r?\n/).filter(Boolean);
-  for (let i = 1; i < lines.length; i += 1) {
-    const c = parseCsvLine(lines[i]);
-    const securityCode = String(c[0] || "").trim();
-    if (!securityCode) continue;
-    map.set(securityCode, {
-      status: String(c[4] || "").trim(),
-      group: String(c[5] || "").trim().toUpperCase(),
-      isin: String(c[7] || "").trim(),
-      instrument: String(c[8] || "").trim(),
-    });
-  }
-  return map;
-}
+const { classifyScrip, isBseMfPlanSymbol } = require("../utils/scripClassifier");
+const {
+  EXCLUDED_BSE_GROUPS,
+  loadBseMaps,
+} = require("../utils/exchangeLists.util");
 
 async function run() {
   await dbReady;
-  const bseMap = loadBseMetaMap();
+  const { byCode: bseMap } = loadBseMaps();
   console.log(`Loaded ${bseMap.size} rows from BSE Equity.csv`);
 
   const { rows } = await pool.query(`
@@ -73,24 +30,26 @@ async function run() {
     const statuses = [];
 
     for (const r of slice) {
+      const bseMeta = r.exch_seg === "BSE" && r.token ? bseMap.get(r.token) || null : null;
       const classified = classifyScrip({
         token: r.token,
         symbol: r.symbol,
         name: r.name,
         exchSeg: r.exch_seg,
         instrumentType: r.instrumenttype,
+        bseMeta,
       });
 
       let isTradable = classified.isTradableCandidate;
       let nextStatus = r.status;
 
-      if (r.exch_seg === "BSE" && r.token && bseMap.has(r.token)) {
-        const meta = bseMap.get(r.token);
-        const isBadStatus = meta.status && meta.status.toLowerCase() !== "active";
-        const isPref = meta.instrument && meta.instrument.toLowerCase() !== "equity";
-        const isBadGroup = BSE_EXCLUDED_GROUPS.has(meta.group);
+      if (bseMeta) {
+        const isBadStatus = bseMeta.status && bseMeta.status.toLowerCase() !== "active";
+        const isNonEquity = bseMeta.inst && bseMeta.inst.toLowerCase() !== "equity";
+        const isBadGroup = EXCLUDED_BSE_GROUPS.has(bseMeta.group);
+        const isMfPlan = isBseMfPlanSymbol(r.symbol, bseMeta);
 
-        if (isBadStatus || isPref || isBadGroup) {
+        if (isBadStatus || isNonEquity || isBadGroup || isMfPlan) {
           isTradable = false;
           if (nextStatus !== "approved") {
             nextStatus = "rejected";

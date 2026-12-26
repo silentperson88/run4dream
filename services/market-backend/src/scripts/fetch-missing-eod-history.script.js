@@ -25,6 +25,7 @@ const TARGET_MASTER_ID = readArg("master-id") ? Number(readArg("master-id")) : n
 const TARGET_TIER = String(readArg("tier", "CORE_EQUITY")).toUpperCase();
 const LIMIT = Math.max(0, Number(readArg("limit", "0")) || 0);
 const LEGACY_FILTER = hasFlag("legacy-filter");
+const ONLY_FETCHED = hasFlag("only-fetched");
 const INCLUDE_LAST_STORED = hasFlag("overlap-last-day");
 const INCLUDE_TODAY = hasFlag("include-today");
 const SKIP_DERIVED = hasFlag("skip-derived");
@@ -122,6 +123,10 @@ function isRowEligible(row) {
     );
   }
 
+  if (ONLY_FETCHED && String(row?.angelone_fetch_status || "").toLowerCase() !== "fetched") {
+    return false;
+  }
+
   const tier = String(row?.universe_tier || "CORE_EQUITY").toUpperCase();
   if (tier === "EXCLUDED") return false;
   if (TARGET_TIER === "ALL") return true;
@@ -213,7 +218,7 @@ async function run() {
   }
 
   console.log(
-    `Starting missing EOD history fetch | tier=${TARGET_TIER} | from=${FROM_DATE} | to=${TO_DATE} | overlapLastDay=${INCLUDE_LAST_STORED} | delayMs=${DELAY_MS} | limit=${LIMIT || "ALL"} | masterId=${Number.isFinite(TARGET_MASTER_ID) ? TARGET_MASTER_ID : "ALL"}`,
+    `Starting missing EOD history fetch | tier=${TARGET_TIER} | onlyFetched=${ONLY_FETCHED} | from=${FROM_DATE} | to=${TO_DATE} | overlapLastDay=${INCLUDE_LAST_STORED} | delayMs=${DELAY_MS} | limit=${LIMIT || "ALL"} | masterId=${Number.isFinite(TARGET_MASTER_ID) ? TARGET_MASTER_ID : "ALL"}`,
   );
 
   const { pool, dbReady } = require("../config/db");
@@ -230,10 +235,15 @@ async function run() {
   if (LEGACY_FILTER) {
     whereClauses.push("LOWER(COALESCE(sm.angelone_fetch_status, '')) = 'fetched'");
     whereClauses.push("UPPER(COALESCE(sm.screener_status, '')) = 'VALID'");
-  } else if (TARGET_TIER !== "ALL") {
-    const allowedTiers = TARGET_TIER.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
-    params.push(allowedTiers);
-    whereClauses.push(`UPPER(COALESCE(sm.universe_tier, 'CORE_EQUITY')) = ANY($${params.length}::text[])`);
+  } else {
+    if (ONLY_FETCHED) {
+      whereClauses.push("LOWER(COALESCE(sm.angelone_fetch_status, '')) = 'fetched'");
+    }
+    if (TARGET_TIER !== "ALL") {
+      const allowedTiers = TARGET_TIER.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+      params.push(allowedTiers);
+      whereClauses.push(`UPPER(COALESCE(sm.universe_tier, 'CORE_EQUITY')) = ANY($${params.length}::text[])`);
+    }
   }
 
   if (Number.isFinite(TARGET_MASTER_ID)) {

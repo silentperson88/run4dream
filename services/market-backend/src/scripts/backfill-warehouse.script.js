@@ -4,6 +4,26 @@ const path = require("path");
 const { spawn } = require("child_process");
 
 const BACKEND_ROOT = path.resolve(__dirname, "../..");
+const activeChildren = new Set();
+
+const terminateActiveChildren = (signal = "SIGTERM") => {
+  for (const child of activeChildren) {
+    try {
+      if (!child.killed) child.kill(signal);
+    } catch (_) {}
+  }
+};
+
+process.on("SIGINT", () => {
+  console.log("[backfill] Received SIGINT — stopping child processes...");
+  terminateActiveChildren("SIGINT");
+  process.exit(130);
+});
+process.on("SIGTERM", () => {
+  console.log("[backfill] Received SIGTERM — stopping child processes...");
+  terminateActiveChildren("SIGTERM");
+  process.exit(143);
+});
 
 const parseArgs = (argv = []) => {
   const args = {
@@ -11,12 +31,16 @@ const parseArgs = (argv = []) => {
     dryRun: false,
     skipEod: false,
     skipScreener: false,
-    from: "2011-01-01",
+    onlyFetched: false,
+    from: "2016-01-01",
     tier: "CORE_EQUITY",
+    eodTier: null,
+    screenerTier: null,
+    eodDelayMs: 500,
     screenerShards: 3,
     screenerChunk: 200,
-    screenerConcurrency: 2,
-    derivedShards: 4,
+    screenerConcurrency: 1,
+    derivedShards: 3,
   };
 
   for (const token of argv) {
@@ -24,9 +48,15 @@ const parseArgs = (argv = []) => {
     else if (token === "--dry-run") args.dryRun = true;
     else if (token === "--skip-eod") args.skipEod = true;
     else if (token === "--skip-screener") args.skipScreener = true;
+    else if (token === "--only-fetched") args.onlyFetched = true;
     else if (token.startsWith("--from=")) args.from = token.slice(7).trim();
     else if (token.startsWith("--tier=")) args.tier = token.slice(7).trim().toUpperCase();
-    else if (token.startsWith("--screener-shards=")) {
+    else if (token.startsWith("--eod-tier=")) args.eodTier = token.slice(11).trim().toUpperCase();
+    else if (token.startsWith("--screener-tier=")) args.screenerTier = token.slice(16).trim().toUpperCase();
+    else if (token.startsWith("--eod-delay-ms=")) {
+      const n = Number(token.slice(15));
+      if (Number.isFinite(n) && n >= 0) args.eodDelayMs = Math.floor(n);
+    } else if (token.startsWith("--screener-shards=")) {
       const n = Number(token.slice(18));
       if (Number.isFinite(n) && n >= 1) args.screenerShards = Math.min(6, Math.floor(n));
     } else if (token.startsWith("--screener-chunk=")) {
@@ -41,6 +71,8 @@ const parseArgs = (argv = []) => {
     }
   }
 
+  args.eodTier = args.eodTier || args.tier;
+  args.screenerTier = args.screenerTier || args.tier;
   return args;
 };
 
@@ -59,9 +91,14 @@ const runNode = (scriptRelPath, args = [], label = scriptRelPath, dryRun = false
       env: process.env,
       stdio: "inherit",
     });
+    activeChildren.add(child);
 
-    child.on("error", reject);
+    child.on("error", (err) => {
+      activeChildren.delete(child);
+      reject(err);
+    });
     child.on("exit", (code) => {
+      activeChildren.delete(child);
       if (code === 0) {
         console.log(`[backfill] DONE ${label}`);
         resolve({ label, code: 0 });
@@ -104,7 +141,7 @@ async function runTestSuite(opts) {
 }
 
 async function runEodStream(opts) {
-  console.log("=== [Stream 1] Starting Indices + Equities EOD + Liquidity + 4-Shard Derived ===");
+  console.log("=== [Stream 1] Starting Indices + Equities EOD + Liquidity + Derived ===");
   await runNode(
     "src/scripts/sync-indices-eod.script.js",
     ["--core-only", `--from=${opts.from}`],
@@ -112,9 +149,17 @@ async function runEodStream(opts) {
     opts.dryRun,
   );
 
+  const eodArgs = [
+    `--tier=${opts.eodTier}`,
+    `--from=${opts.from}`,
+    `--delay-ms=${opts.eodDelayMs}`,
+    "--skip-derived",
+  ];
+  if (opts.onlyFetched) eodArgs.push("--only-fetched");
+
   await runNode(
     "src/scripts/fetch-missing-eod-history.script.js",
-    [`--tier=${opts.tier}`, `--from=${opts.from}`, "--delay-ms=0", "--skip-derived"],
+    eodArgs,
     "full-equities-eod",
     opts.dryRun,
   );
@@ -148,18 +193,21 @@ async function runScreenerStream(opts) {
 
   const shardTasks = [];
   for (let idx = 0; idx < opts.screenerShards; idx += 1) {
+    const screenerArgs = [
+      "--mode=pending",
+      `--tier=${opts.screenerTier}`,
+      `--shards=${opts.screenerShards}`,
+      `--shard-index=${idx}`,
+      `--chunk-size=${opts.screenerChunk}`,
+      `--concurrency=${opts.screenerConcurrency}`,
+      "--drain",
+    ];
+    if (opts.onlyFetched) screenerArgs.push("--only-fetched");
+
     shardTasks.push(
       runNode(
         "src/workers/fundamentals.parallel.worker.js",
-        [
-          "--mode=pending",
-          `--tier=${opts.tier}`,
-          `--shards=${opts.screenerShards}`,
-          `--shard-index=${idx}`,
-          `--chunk-size=${opts.screenerChunk}`,
-          `--concurrency=${opts.screenerConcurrency}`,
-          "--drain",
-        ],
+        screenerArgs,
         `screener-shard-${idx + 1}/${opts.screenerShards}`,
         opts.dryRun,
       ),

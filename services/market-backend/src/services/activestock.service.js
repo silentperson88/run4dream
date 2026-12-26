@@ -192,6 +192,26 @@ exports.updateActiveStockPrice = async (token, priceData) => {
   return updatedStock;
 };
 
+exports.updateActiveStockPriceByMasterId = async (masterId, priceData) => {
+  const updatedStock = await activeStocksRepo.updateByMasterId(masterId, {
+    ltp: priceData.ltp,
+    open: priceData.open,
+    high: priceData.high,
+    low: priceData.low,
+    close: priceData.close,
+    percentChange: priceData.percentChange,
+    avgPrice: priceData.avgPrice,
+    lowerCircuit: priceData.lowerCircuit,
+    upperCircuit: priceData.upperCircuit,
+    week52Low: priceData.week52Low,
+    week52High: priceData.week52High,
+    updatedAt: new Date(),
+  });
+
+  if (!updatedStock) throw new Error("Active stock not found for master_id=" + masterId);
+  return updatedStock;
+};
+
 exports.bulkUpdateStocksInFullMode = async (stocks) => {
   if (!stocks || !stocks.length) return;
   await activeStocksRepo.bulkUpsertByToken(stocks, [

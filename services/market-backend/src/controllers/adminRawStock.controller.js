@@ -115,4 +115,26 @@ const updateRawStockStatus = async (req, res) => {
   }
 };
 
-module.exports = { getAllRawStocks, getRawStockPrice, createRawStock, updateRawStockStatus };
+const getRawStocksSummary = async (_req, res) => {
+  try {
+    const summary = await rawstockService.getRawStocksSummary();
+    return res.json({
+      success: true,
+      data: summary,
+    });
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch raw stocks summary",
+      error: error.message,
+    });
+  }
+};
+
+module.exports = {
+  getAllRawStocks,
+  getRawStocksSummary,
+  getRawStockPrice,
+  createRawStock,
+  updateRawStockStatus,
+};

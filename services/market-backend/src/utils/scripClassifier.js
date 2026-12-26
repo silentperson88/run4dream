@@ -1,3 +1,5 @@
+const { isMutualFundIsin, isMutualFundIssuerOrName } = require("./exchangeLists.util");
+
 const NSE_EQUITY_SERIES = new Set(["EQ", "BE", "SM", "ST"]);
 const NSE_NON_TRADABLE_EQUITY_SERIES = new Set(["BZ", "BL", "GC", "IL", "IT"]);
 const DEBT_SERIES_PATTERN = /^(SG|GS|TB|GB|NC|ND|NH|NI|N\d+|Y\d+|Z\d+|D\d+|P\d+|W\d+)$/i;
@@ -5,6 +7,21 @@ const RIGHTS_SERIES_PATTERN = /^RE\d*$/i;
 const REIT_INVIT_SERIES_PATTERN = /^(IV|RR)$/i;
 const MF_SERIES_PATTERN = /^MF$/i;
 const ETF_NAME_OR_SYMBOL_PATTERN = /(BEES|ETF|GOLDETF|SILVERETF|LIQUIDCASE|TATAGOLD|TATSILV|SETF|NIFTYIETF|SENSEXIETF|MIDCAPIETF|SMALLCAPETF|GILT5YBEES|SDL26BEES)/i;
+// BSE segregated mutual fund plan codes typically start with "0" + digit (e.g. 08ABB, 08MPD, 08QPD),
+// whereas real equities can start with non-zero digits (e.g. 63MOONS, 3MINDIA).
+const BSE_ZERO_PREFIX_MF_PLAN_PATTERN = /^0[0-9][A-Z]{2,5}$/i;
+
+function isBseMfPlanSymbol(symbol, bseMeta = null) {
+  if (bseMeta?.isMutualFundUnit) return true;
+  if (bseMeta?.isin && isMutualFundIsin(bseMeta.isin)) return true;
+  if (bseMeta?.issuerName && isMutualFundIssuerOrName(bseMeta.issuerName)) return true;
+  if (bseMeta?.secName && isMutualFundIssuerOrName(bseMeta.secName)) return true;
+  // If BSE Equity.csv explicitly identifies a non-MF equity (INE... ISIN), do not mark it MF_ETF.
+  if (bseMeta?.isin && /^INE[A-Z0-9]{9}$/.test(String(bseMeta.isin).trim().toUpperCase())) {
+    return false;
+  }
+  return BSE_ZERO_PREFIX_MF_PLAN_PATTERN.test(String(symbol || "").trim().toUpperCase());
+}
 
 function extractSeriesAndBase(symbol, exchSeg) {
   const clean = String(symbol || "").trim().toUpperCase();
@@ -31,7 +48,7 @@ function isEtfScrip(symbol, name, series) {
   return ETF_NAME_OR_SYMBOL_PATTERN.test(s) || /\bETF\b|\bBEES\b/.test(n);
 }
 
-function classifyScrip({ token, symbol, name, exchSeg, instrumentType }) {
+function classifyScrip({ token, symbol, name, exchSeg, instrumentType, bseMeta = null }) {
   const cleanToken = String(token || "").trim();
   const cleanSymbol = String(symbol || "").trim().toUpperCase();
   const cleanName = String(name || "").trim().toUpperCase();
@@ -89,7 +106,7 @@ function classifyScrip({ token, symbol, name, exchSeg, instrumentType }) {
       if (/^[789][0-9]{5}$/.test(cleanToken)) {
         return { assetClass: "DEBT_BOND", series, baseSymbol, isTradableCandidate: false, isEtf: false };
       }
-      if (/^[0-9]{2}[A-Z]{2,5}$/.test(cleanSymbol)) {
+      if (isBseMfPlanSymbol(cleanSymbol, bseMeta)) {
         return { assetClass: "MF_ETF", series, baseSymbol, isTradableCandidate: false, isEtf: true };
       }
     }
@@ -142,5 +159,6 @@ function classifyScrip({ token, symbol, name, exchSeg, instrumentType }) {
 module.exports = {
   extractSeriesAndBase,
   isEtfScrip,
+  isBseMfPlanSymbol,
   classifyScrip,
 };

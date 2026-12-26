@@ -210,6 +210,34 @@ const list = async (
   };
 };
 
+const getSummaryBySegmentAndAssetClass = async (db = pool) => {
+  const { rows } = await db.query(`
+    SELECT
+      COALESCE(NULLIF(TRIM(UPPER(r.exch_seg)), ''), 'UNKNOWN') AS exch_seg,
+      COALESCE(NULLIF(TRIM(UPPER(r.asset_class)), ''), 'UNCLASSIFIED') AS asset_class,
+      COUNT(*)::int AS total_count,
+      COUNT(*) FILTER (WHERE LOWER(r.status) = 'approved')::int AS approved_count,
+      COUNT(*) FILTER (WHERE LOWER(r.status) = 'pending')::int AS pending_count,
+      COUNT(*) FILTER (WHERE LOWER(r.status) = 'rejected')::int AS rejected_count,
+      COUNT(*) FILTER (WHERE r.is_tradable_candidate = TRUE)::int AS tradable_candidate_count,
+      COUNT(sm.id)::int AS in_stock_master_count,
+      COUNT(sm.id) FILTER (WHERE sm.is_active = TRUE)::int AS active_in_master_count,
+      COUNT(im.id)::int AS in_index_master_count,
+      MIN(r.symbol) AS sample_1,
+      MAX(r.symbol) AS sample_2
+    FROM rawstocks r
+    LEFT JOIN stock_master sm ON sm.raw_stock_id = r.id
+    LEFT JOIN index_master im ON im.raw_stock_id = r.id
+    GROUP BY 1, 2
+    ORDER BY
+      CASE WHEN COALESCE(NULLIF(TRIM(UPPER(r.exch_seg)), ''), 'UNKNOWN') IN ('NSE', 'BSE') THEN 0 ELSE 1 END ASC,
+      1 ASC,
+      total_count DESC
+  `);
+
+  return rows;
+};
+
 module.exports = {
   normalizeRawStock,
   getById,
@@ -221,4 +249,5 @@ module.exports = {
   create,
   updateById,
   list,
+  getSummaryBySegmentAndAssetClass,
 };

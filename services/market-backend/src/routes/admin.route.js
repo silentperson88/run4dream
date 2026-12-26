@@ -3,6 +3,7 @@ const router = express.Router();
 
 const {
   getAllRawStocks,
+  getRawStocksSummary,
   getRawStockPrice,
   createRawStock,
   updateRawStockStatus,
@@ -31,6 +32,7 @@ router.get("/server-status", checkLoginStatus);
 
 // Raw stock listing
 router.get("/raw-stocks", getAllRawStocks);
+router.get("/raw-stocks/summary", getRawStocksSummary);
 router.post("/raw-stock", createRawStock);
 router.get("/stock-universe-audit", getStockUniverseAudit);
 router.post("/stock-universe-audit/mark-inactive", markStockUniverseFilteredInactive);

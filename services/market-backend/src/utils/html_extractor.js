@@ -1,5 +1,11 @@
 const cheerio = require("cheerio");
 const { launchChromium } = require("./browserLauncher");
+const {
+  parsePeerHeader,
+  parsePeerKpiCell,
+  normalizeStandardMap,
+  isOtherSimilarMarker,
+} = require("./screenerPeers.util");
 
 const DEFAULT_WAIT_FOR = "#peers";
 
@@ -363,6 +369,134 @@ const extractSectionHtml = ($, selector) => {
   return node.length ? node : null;
 };
 
+const extractPeerCompanyFromDom = ($cell) => {
+  const link = $cell.find("a").first();
+  const url = link.attr("href") || null;
+  const linkText = normalizeText(link.text());
+  const badgeNode = $cell.find(".badge, .tag, .pill, .sub-label, .font-size-11, span.ink-600, small").first();
+  const badge = badgeNode.length ? normalizeText(badgeNode.text()) : null;
+  const summaryParts = [];
+  $cell.find("p, .commentary, .peer-summary, .ink-700, .description").each((_, el) => {
+    const t = normalizeText($(el).text());
+    if (t && t !== linkText && t !== badge) summaryParts.push(t);
+  });
+  if (linkText) {
+    let summary = summaryParts.join(" ").trim() || null;
+    if (!summary) {
+      const fullText = normalizeText($cell.text());
+      let leftover = fullText.replace(linkText, "").trim();
+      if (badge) leftover = leftover.replace(badge, "").trim();
+      if (leftover && leftover.length > 3) summary = leftover;
+    }
+    return { name: linkText, badge: badge || null, summary, url };
+  }
+  return { name: normalizeText($cell.text()), badge: null, summary: null, url: null };
+};
+
+const extractPeersSection = ($section, $) => {
+  const $table = $section.find("table").first();
+  if (!$table.length) return null;
+  const tableClass = normalizeText($table.attr("class") || "");
+  const headerCells = $table.find("thead th").toArray();
+  const rawHeaders = headerCells.length
+    ? headerCells.map((th) => {
+        const $th = $(th);
+        const tooltip = normalizeText($th.attr("data-tooltip") || $th.attr("title") || "");
+        const text = normalizeText($th.text());
+        return tooltip && !text.includes(tooltip) ? `${text} ${tooltip}` : text;
+      })
+    : $table.find("tbody tr").first().find("th").toArray().map((th) => normalizeText($(th).text()));
+  if (!rawHeaders.length) return null;
+
+  const columns = rawHeaders.map((h, i) => parsePeerHeader(h, i));
+  const sectorLabel = normalizeText(rawHeaders[0]) || null;
+  const firstStdIdx = columns.findIndex((c) => c.isStandard);
+  const stdColumns = firstStdIdx >= 0 ? columns.slice(firstStdIdx) : [];
+  const kpiColumns = firstStdIdx > 1 ? columns.slice(1, firstStdIdx) : [];
+  const stdCount = stdColumns.length;
+  const primaryPeers = [];
+  const otherPeers = [];
+  let inOtherSection = false;
+
+  const trList = $table.find("tbody tr").toArray();
+  for (const tr of trList) {
+    const $tr = $(tr);
+    if ($tr.find("th").length && !$tr.find("td").length) {
+      if (isOtherSimilarMarker(normalizeText($tr.text()))) inOtherSection = true;
+      continue;
+    }
+    const $cells = $tr.find("td").toArray();
+    if (!$cells.length) continue;
+    if ($cells.length === 1 && isOtherSimilarMarker(normalizeText($tr.text()))) {
+      inOtherSection = true;
+      continue;
+    }
+    const cellNodes = [];
+    let sawOtherMarker = false;
+    for (const td of $cells) {
+      const $td = $(td);
+      if (isOtherSimilarMarker(normalizeText($td.text()))) {
+        sawOtherMarker = true;
+        inOtherSection = true;
+        continue;
+      }
+      cellNodes.push($td);
+    }
+    if (!cellNodes.length) continue;
+    const company = extractPeerCompanyFromDom(cellNodes[0]);
+    if (!company.name) continue;
+    const cellTexts = cellNodes.slice(1).map(($td) => normalizeText($td.text()));
+    const nonEmptyTrailing = cellTexts.filter((v) => v && v !== "-" && v !== "—").length;
+    const isOtherRow = inOtherSection || sawOtherMarker || (kpiColumns.length > 0 && stdCount > 0 && cellTexts.length <= stdCount && nonEmptyTrailing <= stdCount);
+    if (isOtherRow && stdCount > 0) {
+      inOtherSection = true;
+      const stdValues = cellTexts.slice(0, stdCount).map((v) => (!v || v === "—" ? null : v));
+      otherPeers.push({
+        name: company.name,
+        url: company.url,
+        standard: normalizeStandardMap(stdColumns, stdValues),
+        standard_values: stdColumns.map((_, i) => stdValues[i] ?? null),
+      });
+      continue;
+    }
+    const kpis = kpiColumns.map((col, idx) => {
+      const $td = cellNodes[1 + idx];
+      const parsed = parsePeerKpiCell($td ? normalizeText($td.text()) : "");
+      return { key: col.key, label: col.label, unit: col.unit, tooltip: col.tooltip, value: parsed.value, subtitle: parsed.subtitle, sourceDate: parsed.sourceDate };
+    });
+    const stdStart = firstStdIdx > 0 ? firstStdIdx - 1 : 0;
+    const stdSlice = cellTexts.slice(stdStart, stdStart + stdCount).map((v) => (!v || v === "—" ? null : v));
+    const stdValues = stdColumns.map((_, i) => stdSlice[i] ?? null);
+    primaryPeers.push({
+      name: company.name,
+      badge: company.badge,
+      summary: company.summary,
+      url: company.url,
+      kpis,
+      standard: normalizeStandardMap(stdColumns, stdValues),
+      standard_values: stdValues,
+    });
+  }
+
+  const shortHeaders = columns.map((c) => c.label);
+  const headerTooltips = columns.map((c) => c.tooltip || c.label);
+  const alignedRows = [
+    ...primaryPeers.map((p) => [p.name, ...p.kpis.map((k) => k.value ?? ""), ...p.standard_values.map((v) => v ?? "")]),
+    ...otherPeers.map((p) => [p.name, ...kpiColumns.map(() => ""), ...p.standard_values.map((v) => v ?? "")]),
+  ];
+  return {
+    title: "Peers",
+    sector_label: sectorLabel,
+    columns: columns.map(({ raw: _raw, ...rest }) => rest),
+    headers: shortHeaders,
+    header_tooltips: headerTooltips,
+    standard_headers: stdColumns.map((c) => c.label),
+    standard_tooltips: stdColumns.map((c) => c.tooltip),
+    primary_peers: primaryPeers,
+    other_peers: otherPeers,
+    main_table: { title: "Peers", headers: shortHeaders, rows: alignedRows, table_class: tableClass || null },
+  };
+};
 const analyzeScreenerHtmlRendered = async (url, options = {}) => {
   const html = await fetchHtmlRendered(url, options);
   let $;
@@ -385,7 +519,7 @@ const analyzeScreenerHtmlRendered = async (url, options = {}) => {
   const shareholdingSection = extractSectionHtml($, "#shareholding");
   const documentsSection = extractSectionHtml($, "#documents");
 
-  const peersTables = peersSection ? extractTablesFromSection(peersSection, $) : [];
+  const peersStructured = peersSection ? extractPeersSection(peersSection, $) : null;
   const quartersTables = quartersSection ? extractTablesFromSection(quartersSection, $) : [];
   const profitLossTables = profitLossSection ? extractTablesFromSection(profitLossSection, $) : [];
   const balanceTables = balanceSheetSection ? extractTablesFromSection(balanceSheetSection, $) : [];
@@ -393,7 +527,6 @@ const analyzeScreenerHtmlRendered = async (url, options = {}) => {
   const ratiosTables = ratiosSection ? extractTablesFromSection(ratiosSection, $) : [];
   const shareholdingTables = shareholdingSection ? extractTablesFromSection(shareholdingSection, $) : [];
 
-  const peersMain = pickMainTable(peersTables);
   const quartersMain = pickMainTable(quartersTables);
   const profitLossMain = pickMainTable(profitLossTables);
   const balanceMain = pickMainTable(balanceTables);
@@ -408,9 +541,7 @@ const analyzeScreenerHtmlRendered = async (url, options = {}) => {
     analysis: {
       pros_cons: analysisSection ? extractProsCons(analysisSection, $) : { pros: [], cons: [] },
     },
-    peers: {
-      main_table: peersMain || null,
-    },
+    peers: peersStructured || { main_table: null },
     quarters: {
       main_table: quartersMain || null,
     },

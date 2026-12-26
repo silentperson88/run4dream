@@ -1,7 +1,7 @@
 require("dotenv").config();
 require("../config/db");
 
-const { pool } = require("../config/db");
+const { pool, dbReady } = require("../config/db");
 const { withTransaction } = require("../repositories/tx");
 const rawstocksRepo = require("../repositories/rawstocks.repository");
 const stockMasterRepo = require("../repositories/stockMaster.repository");
@@ -10,6 +10,8 @@ const stockMasterService = require("../services/stockMaster.service");
 const activeStockService = require("../services/activestock.service");
 const stockFundamentalsService = require("../services/stockFundamental.service");
 const { enrichUniverse } = require("../scripts/enrich-universe.script");
+const { extractSeriesAndBase, isEtfScrip, isBseMfPlanSymbol } = require("../utils/scripClassifier");
+const { CORE_BSE_GROUPS, EXCLUDED_BSE_GROUPS, loadNseMap, loadBseMaps } = require("../utils/exchangeLists.util");
 
 const BATCH_SIZE = Math.max(1, Number(process.env.RAWSTOCKS_TO_MASTER_BATCH_SIZE || 500));
 
@@ -31,10 +33,29 @@ const runtime = {
   rawStockId: readArg("rawstock-id", "id"),
   token: readArg("token"),
   symbol: readArg("symbol"),
+  coreOnly: hasFlag("core-only", "must-use"),
+  includeEtfs: hasFlag("include-etfs"),
+  dryRun: hasFlag("dry-run"),
   once: hasFlag("once", "single", "test"),
 };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const ELIGIBLE_CORE_RAWSTOCKS_SQL = `
+  SELECT
+    id, token, symbol, name, exch_seg, instrumenttype, asset_class, series, lotsize, tick_size, status, security_code
+  FROM public.rawstocks
+  WHERE
+    status = 'pending'
+    AND asset_class = 'EQUITY'
+    AND is_tradable_candidate = TRUE
+    AND (
+      (exch_seg = 'NSE' AND series = 'EQ')
+      OR
+      (exch_seg = 'BSE')
+    )
+  ORDER BY symbol ASC
+`;
 
 const ELIGIBLE_RAWSTOCKS_SQL = `
   SELECT
@@ -64,6 +85,63 @@ const buildScreenerUrl = (rawStock) =>
 
 const normalizeToken = (value) => String(value ?? "").trim();
 
+const filterCoreOnlyRows = async (rows) => {
+  const nseMap = loadNseMap();
+  const { byCode: bseByCode, byId: bseById } = loadBseMaps();
+
+  const { rows: allNseEqRows } = await pool.query(`
+    SELECT symbol, name
+    FROM public.rawstocks
+    WHERE exch_seg = 'NSE'
+      AND asset_class = 'EQUITY'
+      AND series = 'EQ'
+  `);
+
+  const nseIsins = new Set();
+  const nseBaseSymbols = new Set();
+  const nseNames = new Set();
+
+  for (const row of allNseEqRows) {
+    const { series, baseSymbol } = extractSeriesAndBase(row.symbol, "NSE");
+    if (series !== "EQ") continue;
+    nseBaseSymbols.add(baseSymbol);
+    nseNames.add(String(row.name || "").trim().toUpperCase());
+    const nseMeta = nseMap.get(baseSymbol);
+    if (nseMeta?.isin) nseIsins.add(nseMeta.isin);
+  }
+
+  return rows.filter((row) => {
+    const exch = String(row.exch_seg || "").toUpperCase();
+    const { series, baseSymbol } = extractSeriesAndBase(row.symbol, exch);
+    if (/NSETEST/i.test(row.symbol) || /NSETEST/i.test(row.name)) return false;
+
+    const etf = isEtfScrip(row.symbol, row.name, series);
+    if (etf && !runtime.includeEtfs) return false;
+
+    if (exch === "NSE") {
+      return series === "EQ";
+    }
+
+    if (exch === "BSE") {
+      const bseMeta = (row.token && bseByCode.get(String(row.token).trim())) || bseById.get(baseSymbol) || null;
+      if (!bseMeta) return false;
+      if (String(bseMeta.status || "").toLowerCase() !== "active") return false;
+      if (String(bseMeta.inst || "").toLowerCase() !== "equity") return false;
+      if (EXCLUDED_BSE_GROUPS.has(bseMeta.group)) return false;
+      if (!CORE_BSE_GROUPS.has(bseMeta.group)) return false;
+      if (isBseMfPlanSymbol(row.symbol, bseMeta)) return false;
+
+      // Deduplicate against NSE equities by ISIN, base symbol, and normalized name
+      if (bseMeta.isin && nseIsins.has(bseMeta.isin)) return false;
+      if (nseBaseSymbols.has(baseSymbol)) return false;
+      if (nseNames.has(String(row.name || "").trim().toUpperCase())) return false;
+      return true;
+    }
+
+    return false;
+  });
+};
+
 const fetchEligibleRawStocks = async () => {
   if (runtime.rawStockId || runtime.token || runtime.symbol) {
     const clauses = [];
@@ -92,6 +170,10 @@ const fetchEligibleRawStocks = async () => {
     return rows;
   }
 
+  if (runtime.coreOnly) {
+    const { rows } = await pool.query(ELIGIBLE_CORE_RAWSTOCKS_SQL);
+    return await filterCoreOnlyRows(rows);
+  }
   const { rows } = await pool.query(ELIGIBLE_RAWSTOCKS_SQL);
   return rows;
 };
@@ -167,8 +249,11 @@ const processOne = async (rawStock, index, total) => {
 };
 
 const run = async () => {
+  await dbReady;
   console.log("Starting rawstocks -> master worker");
-  console.log(`Batch size hint=${BATCH_SIZE}`);
+  console.log(
+    `Batch size hint=${BATCH_SIZE} | coreOnly=${runtime.coreOnly} | includeEtfs=${runtime.includeEtfs} | dryRun=${runtime.dryRun}`,
+  );
 
   const rows = await fetchEligibleRawStocks();
   if (!rows.length) {
@@ -176,8 +261,21 @@ const run = async () => {
     return;
   }
 
+  const byEx = rows.reduce((acc, r) => {
+    const ex = String(r.exch_seg || "").toUpperCase();
+    acc[ex] = (acc[ex] || 0) + 1;
+    return acc;
+  }, {});
   const total = runtime.once ? Math.min(1, rows.length) : rows.length;
-  console.log(`Eligible rawstocks found: ${rows.length}`);
+  console.log(`Eligible rawstocks found: ${rows.length}`, byEx);
+
+  if (runtime.dryRun) {
+    console.log(
+      `[rawstocks->master] DRY RUN — sample first 10:`,
+      rows.slice(0, 10).map((r) => `${r.exch_seg}:${r.symbol}(${r.token})`),
+    );
+    return;
+  }
 
   const targetRows = runtime.once ? rows.slice(0, 1) : rows;
   let created = 0;
@@ -214,4 +312,5 @@ run()
     try {
       await pool.end();
     } catch (_) {}
+    process.exit(process.exitCode || 0);
   });

@@ -56,6 +56,7 @@ const runtime = {
   drain: hasFlag("drain"),
   once: hasFlag("once", "single", "test"),
   force: hasFlag("force", "override"),
+  onlyFetched: hasFlag("only-fetched"),
   concurrency: Math.max(1, Number(readArg("concurrency") || FAST_CONCURRENCY)),
   waitUntil: (readArg("wait-until") || "domcontentloaded").toLowerCase(),
 };
@@ -137,6 +138,7 @@ const fetchCandidatesFromDb = async (_mode = "pending", limit = CANDIDATE_LIMIT)
         !processedMasterIds.has(String(m.id)) &&
         (runtime.shards <= 1 || Number(m.id) % runtime.shards === runtime.shardIndex) &&
         isTierAllowedForScreener(m) &&
+        (!runtime.onlyFetched || String(m?.angelone_fetch_status || "").toLowerCase() === "fetched") &&
         (runtime.force ? m?.is_active === true : stockMasterService.canFetchScreener(m)),
     )
     .sort((a, b) => {
