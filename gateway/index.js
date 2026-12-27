@@ -60,7 +60,8 @@ const resolveFrontendDistDir = () => {
     path.resolve(__dirname, "../../run4dream_frontend/SMRTLEY_frontend/out"),
   ].filter(Boolean);
 
-  for (const dir of candidates) {
+  for (const rawDir of candidates) {
+    const dir = path.isAbsolute(rawDir) ? rawDir : path.resolve(__dirname, rawDir);
     if (fs.existsSync(dir) && fs.existsSync(path.join(dir, "index.html"))) {
       return dir;
     }
