@@ -1,0 +1,56 @@
+name: Deploy Backend (development)
+
+on:
+  push:
+    branches:
+      - development
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy backend via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            set -e
+            export PATH="$PATH:/usr/local/bin"
+
+            APP_ROOT="/opt/ab/run4dream"
+            FRONTEND_OUT="/opt/ab/SMRTLEY_frontend/out"
+
+            echo "=== Pulling backend (development) ==="
+            cd "$APP_ROOT"
+            git fetch origin development
+            git checkout development
+            git pull origin development
+
+            echo "=== Installing backend dependencies ==="
+            npm install --omit=dev
+            cd "$APP_ROOT/gateway" && npm install --omit=dev
+            cd "$APP_ROOT/services/market-backend" && npm install --omit=dev
+            cd "$APP_ROOT/services/user-backend" && npm install --omit=dev
+            cd "$APP_ROOT/services/content-backend" && npm install --omit=dev
+
+            echo "=== Running database migrations ==="
+            cd "$APP_ROOT/services/market-backend" && npm run migrate
+            cd "$APP_ROOT/services/user-backend" && npm run migrate
+
+            echo "=== Restarting backend & scheduler via PM2 ==="
+            cd "$APP_ROOT"
+            if pm2 describe run4dream-backend > /dev/null 2>&1; then
+              FRONTEND_DIST_DIR="$FRONTEND_OUT" pm2 restart run4dream-backend --update-env
+            else
+              FRONTEND_DIST_DIR="$FRONTEND_OUT" pm2 start npm --name run4dream-backend -- run start:all
+            fi
+
+            if pm2 describe market-scheduler > /dev/null 2>&1; then
+              pm2 restart market-scheduler --update-env
+            fi
+
+            pm2 save
+            echo "=== Backend deploy complete ==="
